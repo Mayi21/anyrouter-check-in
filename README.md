@@ -15,6 +15,11 @@
 
 用于 Claude Code 中转站 Any Router 网站多账号每日签到，一次 $25，限时注册即送 100 美金，[点击这里注册](https://anyrouter.top/register?aff=gSsN)。业界良心，支持 Claude Sonnet 4.5、GPT-5-Codex、Claude Code 百万上下文（使用 `/model sonnet[1m]` 开启），`gemini-2.5-pro` 模型。
 
+> **关于本 fork**：新版 new-api 的 dashboard 鉴权改用 JWT + Personal Access Token，
+> 旧的 `session` cookie 已不参与鉴权，签到接口也从 `/api/user/sign_in` 换成了
+> `/api/user/checkin`。本 fork 已把主线切到 **PAT**，并实现了纯 Python 的阿里云 WAF 绕过，
+> 因此**不再需要浏览器**，单账号签到约 0.2 秒，CI 全程 30 秒内跑完。
+
 ## 功能特性
 
 - ✅ 多平台（兼容 NewAPI 与 OneAPI）
@@ -126,6 +131,14 @@ SSO 账号（LinuxDO / GitHub / OIDC 等）也能用。
 > Network 面板过滤 Fetch/XHR 找到 `New-Api-User` 头（正常 5 位数）作为 `api_user`。
 > 这条路在新版 new-api 上已失效，只作兼容保留。
 
+**三种认证方式的实际开销**（单账号，实测）：
+
+| 方式 | 需要浏览器 | 耗时 | 受站点改版影响 |
+|---|---|---|---|
+| `access_token`（PAT） | ❌ | **≈0.2 秒** | 几乎不受 |
+| `email` + `password` | ✅ | 40–60 秒 | 登录页 / Turnstile / 密码加密 |
+| `cookies`（旧 session） | ✅ | 40–60 秒 | 已失效 |
+
 ### 5. 启用 GitHub Actions
 
 1. 在你的仓库中，点击 "Actions" 选项卡
@@ -147,37 +160,38 @@ SSO 账号（LinuxDO / GitHub / OIDC 等）也能用。
 
 - 脚本每 6 小时执行一次（1. action 无法准确触发，基本延时 1~1.5h；2. 目前观测到 anyrouter 的签到是每 24h 而不是零点就可签到）
 - 你也可以随时手动触发签到
+- **单次 workflow 耗时**：PAT 场景下约 20–40 秒（不含 apt / 浏览器安装，纯 `uv sync` + 签到）
 
 ## 注意事项
 
-- 请确保每个账号的 cookies 和 API User 都是正确的
+- 请确保每个账号的 `access_token`（PAT）是正确的，且权限包含 **Wallet**
 - 可以在 Actions 页面查看详细的运行日志
 - 支持部分账号失败，只要有账号成功签到，整个任务就不会失败
-- 报 401 错误，请重新获取 cookies，理论 1 个月失效，但有 Bug，详见 [#6](https://github.com/millylee/anyrouter-check-in/issues/6)
+- 报 `401 AUTH_UNAUTHORIZED` 说明 PAT 失效或被撤销，重新创建即可；
+  报 `403 ACCESS_TOKEN_SCOPE_DENIED` 说明 PAT 少了 `wallet:write` 权限
 - 请求 200，但出现 Error 1040（08004）：Too many connections，官方数据库问题，目前已修复，但遇到几次了，详见 [#7](https://github.com/millylee/anyrouter-check-in/issues/7)
 
 ## 配置示例
 
-### 基础配置（向后兼容）
+### 基础配置（推荐：PAT）
 
 假设你有两个账号需要签到，不指定 provider 时默认使用 anyrouter：
 
 ```json
 [
   {
-    "cookies": {
-      "session": "abc123session"
-    },
-    "api_user": "user123"
+    "name": "主账号",
+    "access_token": "nap_xxxxxxxxxxxxxxxxxxxxxxxx"
   },
   {
-    "cookies": {
-      "session": "xyz789session"
-    },
-    "api_user": "user456"
+    "name": "备用账号",
+    "access_token": "nap_yyyyyyyyyyyyyyyyyyyyyyyy"
   }
 ]
 ```
+
+> 旧版用 `cookies.session` + `api_user` 的写法仍可解析，但新版 new-api 已不再
+> 接受 session cookie 鉴权，请尽早换到 `access_token`。
 
 ### 多服务商配置
 
@@ -188,18 +202,12 @@ SSO 账号（LinuxDO / GitHub / OIDC 等）也能用。
   {
     "name": "AnyRouter 主账号",
     "provider": "anyrouter",
-    "cookies": {
-      "session": "abc123session"
-    },
-    "api_user": "user123"
+    "access_token": "nap_xxxxxxxxxxxxxxxxxxxxxxxx"
   },
   {
     "name": "AgentRouter 备用",
     "provider": "agentrouter",
-    "cookies": {
-      "session": "xyz789session"
-    },
-    "api_user": "user456"
+    "access_token": "nap_yyyyyyyyyyyyyyyyyyyyyyyy"
   }
 ]
 ```
@@ -241,7 +249,10 @@ SSO 账号（LinuxDO / GitHub / OIDC 等）也能用。
 **关于 `bypass_method`**：
 
 - 不设置或设置为 `null`：直接使用用户提供的 cookies 进行请求（适合无 WAF 保护的网站）
-- 设置为 `"waf_cookies"`：使用 CloakBrowser 打开浏览器获取 WAF cookies 后再进行请求（适合有 WAF 保护的网站）
+- 设置为 `"waf_cookies"`：需要先拿到 WAF cookies 再请求（适合有 WAF 保护的网站）。
+  获取方式**优先用纯 HTTP 解 `acw_sc__v2`**（约 0.2 秒，不需要浏览器）；
+  解不出或缺少必需 cookie 时才回落到 CloakBrowser 浏览器方案。
+  浏览器兜底需要额外依赖：`uv sync --extra browser`。
 
 > 注：`anyrouter` 和 `agentrouter` 已内置默认配置，无需在 `PROVIDERS` 中配置
 
@@ -256,11 +267,12 @@ SSO 账号（LinuxDO / GitHub / OIDC 等）也能用。
 
 - `domain` (必需)：服务商的域名
 - `login_path` (可选)：登录页面路径，默认为 `/login`（仅在 `bypass_method` 为 `"waf_cookies"` 时使用）
-- `sign_in_path` (可选)：签到 API 路径，默认为 `/api/user/sign_in`
+- `sign_in_path` (可选)：签到 API 路径，默认为 `/api/user/checkin`（旧版 new-api 为 `/api/user/sign_in`）
 - `user_info_path` (可选)：用户信息 API 路径，默认为 `/api/user/self`
 - `api_user_key` (可选)：API 用户标识请求头名称，默认为 `new-api-user`
 - `bypass_method` (可选)：WAF 绕过方法
-  - `"waf_cookies"`：使用 CloakBrowser 打开浏览器获取 WAF cookies 后再执行签到
+  - `"waf_cookies"`：先获取 WAF cookies 再执行签到。优先纯 Python 解 `acw_sc__v2`，
+    失败时才回落 CloakBrowser（需 `uv sync --extra browser`）
   - 不设置或 `null`：直接使用用户 cookies 执行签到（适合无 WAF 保护的网站）
 - `waf_cookie_names` (可选)：绕过 WAF 所需 cookie 的名称列表，`bypass_method` 为 `waf_cookies` 时必须设置
 
@@ -283,7 +295,7 @@ SSO 账号（LinuxDO / GitHub / OIDC 等）也能用。
 
 - `anyrouter`：
   - `bypass_method: "waf_cookies"`（需要先获取 WAF cookies，然后执行签到）
-  - `sign_in_path: "/api/user/sign_in"`
+  - `sign_in_path: "/api/user/checkin"`
 - `agentrouter`：
   - `bypass_method: "waf_cookies"`（需要获取 `acw_tc`）
   - `sign_in_path: null`（查询用户信息时自动签到）
@@ -496,29 +508,35 @@ Webhook 发送的 JSON 数据格式：
 
 ## 故障排除
 
-如果签到失败，请检查：
+如果签到失败，请按错误码排查：
 
-1. 账号配置格式是否正确
-2. cookies 是否过期
-3. API User 是否正确
-4. 网站是否更改了签到接口
-5. 查看 Actions 运行日志获取详细错误信息
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `401 AUTH_UNAUTHORIZED` | PAT 失效、被撤销，或填错了 | 重新创建 Access Token |
+| `403 ACCESS_TOKEN_SCOPE_DENIED` | PAT 缺少 `wallet:write` 权限 | 编辑 token，补上 Wallet 权限 |
+| `403 AUTH_SESSION_REQUIRED` | 用 PAT 访问了必须浏览器会话的接口 | 正常现象，签到不需要这些接口 |
+| 返回 HTML 且含 `var arg1=` | WAF 挑战没解开 | 纯 HTTP 解法失效，检查日志是否回落到浏览器 |
+| `Unable to get WAF cookies` | WAF 解法与浏览器兜底都失败 | 确认已 `uv sync --extra browser` |
+| `ERROR: Account N must have one of: ...` | 账号配置里这三项一个都没填 | 至少填 `access_token` |
+
+其它情况查看 Actions 运行日志，或本地 `uv run checkin.py` 复现。
 
 ## 本地开发环境设置
 
 如果你需要在本地测试或开发，请按照以下步骤设置：
 
 ```bash
-# 安装所有依赖
+# 安装开发依赖（默认不含浏览器，纯 PAT 签到足够）
 uv sync --dev
 
-# 安装 CloakBrowser 浏览器
-uv run python -m cloakbrowser install
+# 需要浏览器登录或 WAF 兜底时，再额外安装：
+# uv sync --dev --extra browser
+# uv run python -m cloakbrowser install
 # 如需使用本地浏览器，可设置 CLOAKBROWSER_BINARY_PATH=/path/to/browser
 
 # 创建 .env 文件并配置（注意：JSON 必须是单行格式）
 # 示例：
-# ANYROUTER_ACCOUNTS=[{"name":"账号1","email":"your@email.com","password":"your_password"}]
+# ANYROUTER_ACCOUNTS=[{"name":"账号1","access_token":"nap_xxxxxxxxxxxxxxxxxxxxxxxx"}]
 # PROVIDERS={"agentrouter":{"domain":"https://agentrouter.org"}}
 # PROXY_SUBSCRIPTION_URL=https://example.com/sub?token=xxx
 # CHECKIN_PROXY_URL=http://127.0.0.1:7890
@@ -532,8 +550,8 @@ uv run checkin.py
 ```bash
 uv sync --dev
 
-# 浏览器相关测试或本地登录可安装 CloakBrowser，或设置 CLOAKBROWSER_BINARY_PATH 指向本地浏览器
-uv run python -m cloakbrowser install
+# 大多数测试不需要浏览器；只有 test_browser_settings 相关用例才依赖 cloakbrowser，
+# 需要时用 uv sync --dev --extra browser（或设置 CLOAKBROWSER_BINARY_PATH）
 
 # 运行测试
 uv run pytest tests/
