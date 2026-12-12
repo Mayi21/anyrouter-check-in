@@ -22,7 +22,8 @@
 - ✅ 智能签到检测：只有当余额真正增加时才视为签到成功
 - ✅ 多种机器人通知（可选），支持自定义 Webhook
 - ✅ 只在成功签到时发送通知，避免重复通知
-- ✅ 绕过 WAF 限制
+- ✅ 绕过 WAF 限制（纯 Python 解阿里云 acw_sc__v2，0.2 秒，无需浏览器）
+- ✅ 支持 Personal Access Token（PAT），SSO 账号也能自动签到
 
 ## 使用方法
 
@@ -32,23 +33,31 @@
 
 ### 2. 获取账号信息
 
-对于每个需要签到的账号，你需要获取：(可借助 [在线 Secrets 配置生成器](https://millylee.github.io/anyrouter-check-in/))
+**推荐方式：Personal Access Token（PAT）**。新版 new-api 的 dashboard 鉴权已经
+改成 JWT + Personal Access Token，登录态 cookie（`session`）不再被识别。
+PAT 是 `nap_` 开头的长期凭证，纯 HTTP 调用，**不需要浏览器、不需要账号密码**，
+SSO 账号（LinuxDO / GitHub / OIDC 等）也能用。
 
-1. **Cookies**: 用于身份验证
-2. **API User**: 用于请求头的 new-api-user 参数（自己配置其它平台时该值需要注意匹配）
+#### 获取 PAT：
 
-#### 获取 Cookies：
+1. 浏览器登录 https://anyrouter.top/
+2. 进入 控制台 → 个人设置 → 安全（Security）→ **Access Tokens**
+3. 新建 token，权限勾选 **Wallet**（签到需要 `wallet:write`），
+   有效期可选「永不过期」
+4. 复制生成的 `nap_...` 串
 
-1. 打开浏览器，访问 https://anyrouter.top/
-2. 登录你的账户
-3. 打开开发者工具 (F12)
-4. 切换到 "Application" 或 "存储" 选项卡
-5. 找到 "Cookies" 选项
-6. 复制所有 cookies
+> 创建 PAT 时需要一次安全验证：有密码的账号用密码，
+> 纯 SSO 账号会在弹窗里再走一次 OAuth。验证只做一次，之后签到不再需要。
 
-#### 获取 API User：
+#### 备选方式：邮箱密码
 
-按照下方图片教程操作获得。
+没有 PAT 时可以用账号密码登录，但每次运行都要启动浏览器过 WAF 和登录页，
+耗时 40-60 秒，且受登录页改版、Turnstile 开关、密码加密开关影响。
+
+#### 兼容方式：旧的 session cookies
+
+`cookies.session` + `api_user` 的配置仍然保留解析逻辑，但新版 new-api 的鉴权链
+已经不读这个 cookie，**大概率返回 401**，建议尽快迁移到 PAT。
 
 ### 3. 设置 GitHub Environment Secret
 
@@ -62,7 +71,25 @@
 
 ### 4. 多账号配置格式
 
-支持单个与多个账号配置，可选 `name` 和 `provider` 字段：
+支持单个与多个账号配置，可选 `name` 和 `provider` 字段。
+
+**推荐：PAT 配置（最快，无需浏览器）**
+
+```json
+[
+  {
+    "name": "我的主账号",
+    "access_token": "nap_xxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  {
+    "name": "备用账号",
+    "provider": "agentrouter",
+    "access_token": "nap_yyyyyyyyyyyyyyyyyyyyyyyy"
+  }
+]
+```
+
+**备选：邮箱密码配置（兼容旧版）**
 
 ```json
 [
@@ -70,23 +97,21 @@
     "name": "我的主账号",
     "email": "account1@example.com",
     "password": "account1_password"
-  },
-  {
-    "name": "备用账号",
-    "provider": "agentrouter",
-    "email": "account2@example.com",
-    "password": "account2_password"
   }
 ]
 ```
 
 **字段说明**：
 
-- `email` + `password`：推荐的浏览器登录方式，登录成功后会自动获取 cookies 与用户标识
-- `cookies`：兼容旧版的 session cookies 登录方式
-- `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；邮箱密码登录可省略
+- `access_token`：**推荐**。PAT 串，直接放进请求头 `Authorization: Bearer <token>`
+- `email` + `password`：备选的浏览器登录方式，登录成功后会自动获取 cookies 与用户标识
+- `cookies`：兼容旧版的 session cookies 登录方式（新版鉴权已不支持，建议迁移）
+- `api_user`：仅旧 session cookies 登录时需要，PAT 与邮箱密码登录都可省略
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
+
+**认证优先级**：`access_token` > `email`+`password` > `cookies`。
+只要填了 `access_token`，该账号就完全不走浏览器。
 
 **默认值说明**：
 
@@ -94,15 +119,9 @@
 - 如果未提供 `name` 字段，会使用 `Account 1`、`Account 2` 等默认名称
 - `anyrouter` 与 `agentrouter` 配置已内置，无需填写
 
-如果使用 session cookies 登录，接下来获取 cookies 与 api_user 的值。
-
-通过 F12 工具，切到 Application 面板，拿到 session 的值，最好重新登录下，该值 1 个月有效期，但有可能提前失效，失效后报 401 错误，到时请再重新获取。
-
-![获取 cookies](./assets/request-session.png)
-
-通过 F12 工具，切到 Network 面板，可以过滤下，只要 Fetch/XHR，找到带 `New-Api-User`，这个值正常是 5 位数，如果是负数或者个位数，正常是未登录。
-
-![获取 api_user](./assets/request-api-user.png)
+> 仍在使用旧 session cookies 的话：通过 F12 的 Application 面板拿 `session` 的值，
+> Network 面板过滤 Fetch/XHR 找到 `New-Api-User` 头（正常 5 位数）作为 `api_user`。
+> 这条路在新版 new-api 上已失效，只作兼容保留。
 
 ### 5. 启用 GitHub Actions
 

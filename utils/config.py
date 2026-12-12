@@ -16,7 +16,7 @@ class ProviderConfig:
 	name: str
 	domain: str
 	login_path: str = '/login'
-	sign_in_path: str | None = '/api/user/sign_in'
+	sign_in_path: str | None = '/api/user/checkin'
 	user_info_path: str = '/api/user/self'
 	api_user_key: str = 'new-api-user'
 	bypass_method: Literal['waf_cookies'] | None = None
@@ -54,7 +54,7 @@ class ProviderConfig:
 			name=name,
 			domain=data['domain'],
 			login_path=data.get('login_path', defaults.login_path if defaults else '/login'),
-			sign_in_path=data.get('sign_in_path', defaults.sign_in_path if defaults else '/api/user/sign_in'),
+			sign_in_path=data.get('sign_in_path', defaults.sign_in_path if defaults else '/api/user/checkin'),
 			user_info_path=data.get('user_info_path', defaults.user_info_path if defaults else '/api/user/self'),
 			api_user_key=data.get('api_user_key', defaults.api_user_key if defaults else 'new-api-user'),
 			bypass_method=data.get('bypass_method', defaults.bypass_method if defaults else None),
@@ -86,7 +86,7 @@ class AppConfig:
 				name='anyrouter',
 				domain='https://anyrouter.top',
 				login_path='/login',
-				sign_in_path='/api/user/sign_in',
+				sign_in_path='/api/user/checkin',
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
 				bypass_method='waf_cookies',
@@ -145,35 +145,83 @@ class AppConfig:
 		return self.providers.get(name)
 
 
+def mask_secret(value: str | None) -> str:
+	"""日志里只暴露首尾几位，避免 token 泄露。"""
+	if not value:
+		return '(empty)'
+	if len(value) <= 12:
+		return '***'
+	return f'{value[:6]}...{value[-4:]}'
+
+
 @dataclass
 class AccountConfig:
-	"""账号配置"""
+	"""账号配置
 
-	cookies: dict | str | None
+	认证方式优先级：access_token（PAT） > email/password > cookies（旧 session）。
+	"""
+
+	cookies: dict | str | None = None
 	api_user: str | None = None
 	provider: str = 'anyrouter'
 	name: str | None = None
 	email: str | None = None
 	password: str | None = None
+	access_token: str | None = None
 
 	@classmethod
 	def from_dict(cls, data: dict, index: int) -> 'AccountConfig':
-		"""从字典创建 AccountConfig"""
+		"""从字典创建 AccountConfig
+
+		推荐的配置形状（方案 A）:
+
+			[{"name": "主号", "access_token": "nap_xxx"}]
+
+		兼容旧形状（方案 B）：把 access_token 写在 cookies 里，这里会把它
+		摘出来当作 PAT 处理，并从 cookies 中移除。
+		"""
 		provider = data.get('provider', 'anyrouter')
 		name = data.get('name', f'Account {index + 1}')
 
+		cookies = data.get('cookies')
+		access_token = data.get('access_token')
+
+		# 兼容：cookies.access_token / cookies.pat 里放的其实是 PAT，不是 cookie
+		if isinstance(cookies, dict):
+			for legacy_key in ('access_token', 'pat'):
+				legacy_value = cookies.pop(legacy_key, None)
+				if legacy_value and not access_token:
+					access_token = legacy_value
+					print(
+						f'[WARNING] Account {index + 1}: access_token 写在 cookies 里了，'
+						f'已自动提升为顶层字段；建议改为 {{"access_token": "nap_..."}}'
+					)
+			cookies = cookies or None
+
+		if isinstance(access_token, str):
+			access_token = access_token.strip() or None
+
 		return cls(
-			cookies=data.get('cookies'),
+			cookies=cookies,
 			api_user=data.get('api_user'),
 			provider=provider,
 			name=name if name else None,
 			email=data.get('email'),
 			password=data.get('password'),
+			access_token=access_token,
 		)
 
 	def has_login_credentials(self) -> bool:
 		"""是否配置了邮箱密码登录"""
 		return bool(self.email and self.password)
+
+	def has_access_token(self) -> bool:
+		"""是否配置了 Personal Access Token"""
+		return bool(self.access_token)
+
+	def has_cookies(self) -> bool:
+		"""是否配置了（旧版）session cookies"""
+		return bool(self.cookies)
 
 	def get_display_name(self, index: int) -> str:
 		"""获取显示名称"""
@@ -205,19 +253,17 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				print(f'ERROR: Account {i + 1} configuration format is incorrect')
 				return None
 
-			if 'api_user' not in account_dict:
-				has_login = account_dict.get('email') and account_dict.get('password')
-				if not has_login:
-					print(
-						f'ERROR: Account {i + 1} missing required field (api_user) - only email+password login can omit it'
-					)
-					return None
-
 			has_cookies = 'cookies' in account_dict and account_dict['cookies']
-			has_login = account_dict.get('email') and account_dict.get('password')
+			has_login = bool(account_dict.get('email') and account_dict.get('password'))
+			has_token = bool(account_dict.get('access_token')) or (
+				isinstance(account_dict.get('cookies'), dict)
+				and bool(account_dict['cookies'].get('access_token') or account_dict['cookies'].get('pat'))
+			)
 
-			if not has_cookies and not has_login:
-				print(f'ERROR: Account {i + 1} must have either cookies or email+password')
+			if not (has_token or has_login or has_cookies):
+				print(
+					f'ERROR: Account {i + 1} must have one of: access_token (recommended), email+password, or cookies'
+				)
 				return None
 
 			if 'name' in account_dict and not account_dict['name']:

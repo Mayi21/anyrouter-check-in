@@ -33,10 +33,11 @@ from utils.browser import (
 	verify_browser_login,
 	wait_for_waf_ready,
 )
-from utils.config import AccountConfig, AppConfig, load_accounts_config
+from utils.config import AccountConfig, AppConfig, load_accounts_config, mask_secret
 from utils.debug import debug_print, is_debug_enabled
 from utils.notify import notify
 from utils.proxy import get_playwright_proxy, get_proxy_server
+from utils.waf import fetch_waf_cookies
 
 load_dotenv()
 
@@ -314,25 +315,54 @@ def get_user_info(client, headers, user_info_url: str):
 		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
 
 
-async def prepare_cookies(account_name: str, provider_config, user_cookies: dict) -> dict | None:
-	"""准备请求所需的 cookies（可能包含 WAF cookies）"""
-	waf_cookies = {}
+async def ensure_waf_cookies(account_name: str, provider_config) -> dict | None:
+	"""拿到签到所需的 WAF cookies。
 
-	if provider_config.needs_waf_cookies():
-		login_url = f'{provider_config.domain}{provider_config.login_path}'
-		waf_cookies = await get_waf_cookies_with_browser(
-			account_name,
-			login_url,
-			provider_config.waf_cookie_names,
-			use_proxy=provider_config.use_proxy,
-		)
-		if not waf_cookies:
-			print(f'[FAILED] {account_name}: Unable to get WAF cookies')
-			return None
+	优先用纯 HTTP 解 acw_sc__v2（约 0.2 秒）；解不出或缺少必需 cookie 时，
+	回落到浏览器方案。provider 不需要 WAF 时返回空字典。
+	"""
+	if not provider_config.needs_waf_cookies():
+		print(f'[INFO] {account_name}: Bypass WAF not required')
+		return {}
+
+	waf_cookies = fetch_waf_cookies(provider_config.domain)
+	required = list(provider_config.waf_cookie_names or [])
+
+	if waf_cookies:
+		missing = [name for name in required if name not in waf_cookies]
+		if not missing:
+			print(f'[INFO] {account_name}: WAF cookies solved over plain HTTP ({len(waf_cookies)} cookies)')
+			return waf_cookies
+		print(f'[WARN] {account_name}: Plain-HTTP WAF solve missing {missing}, falling back to browser')
 	else:
-		print(f'[INFO] {account_name}: Bypass WAF not required, using user cookies directly')
+		print(f'[WARN] {account_name}: Plain-HTTP WAF solve failed (algorithm may be rotated), falling back to browser')
 
-	return {**waf_cookies, **user_cookies}
+	login_url = f'{provider_config.domain}{provider_config.login_path}'
+	waf_cookies = await get_waf_cookies_with_browser(
+		account_name,
+		login_url,
+		required,
+		use_proxy=provider_config.use_proxy,
+	)
+	if not waf_cookies:
+		print(f'[FAILED] {account_name}: Unable to get WAF cookies')
+		return None
+	return dict(waf_cookies)
+
+
+ALREADY_CHECKED_IN_KEYWORDS = (
+	'已经签到',
+	'已签到',
+	'重复签到',
+	'already checked',
+	'already signed',
+	'check-in already',
+)
+
+
+def _is_already_checked_in(message: str) -> bool:
+	lowered = (message or '').lower()
+	return any(keyword in lowered for keyword in ALREADY_CHECKED_IN_KEYWORDS)
 
 
 def execute_check_in(client, account_name: str, provider_config, headers: dict):
@@ -347,30 +377,27 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 
 	print(f'[RESPONSE] {account_name}: Response status code {response.status_code}')
 
-	if response.status_code == 200:
-		try:
-			result = response.json()
-			if result.get('ret') == 1 or result.get('code') == 0 or result.get('success'):
-				print(f'[SUCCESS] {account_name}: Check-in successful!')
-				return True
-			else:
-				error_msg = result.get('msg', result.get('message', 'Unknown error'))
-				already_checked_keywords = ['已经签到', '已签到', '重复签到', 'already checked', 'already signed']
-				if any(keyword in error_msg.lower() for keyword in already_checked_keywords):
-					print(f'[SUCCESS] {account_name}: Already checked in today')
-					return True
-				print(f'[FAILED] {account_name}: Check-in failed - {error_msg}')
-				return False
-		except json.JSONDecodeError:
-			if 'success' in response.text.lower():
-				print(f'[SUCCESS] {account_name}: Check-in successful!')
-				return True
-			else:
-				print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
-				return False
-	else:
+	if response.status_code != 200:
 		print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}')
 		return False
+
+	try:
+		result = response.json()
+	except json.JSONDecodeError:
+		print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
+		return False
+
+	if result.get('success'):
+		print(f'[SUCCESS] {account_name}: Check-in successful!')
+		return True
+
+	message = result.get('message') or result.get('msg') or 'Unknown error'
+	if _is_already_checked_in(message):
+		print(f'[SUCCESS] {account_name}: Already checked in today')
+		return True
+
+	print(f'[FAILED] {account_name}: Check-in failed - {message}')
+	return False
 
 
 def format_check_in_notification(detail: dict) -> str:
@@ -420,11 +447,17 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 
-	# 邮箱密码优先
+	# 认证方式优先级：PAT > 邮箱密码 > 旧 session cookies
 	all_cookies = None
 	resolved_api_user: str | None = None
+	access_token: str | None = None
 	auth_method = None
-	if account.has_login_credentials():
+	if account.has_access_token():
+		assert account.access_token is not None
+		access_token = account.access_token
+		auth_method = 'personal access token'
+		print(f'[AUTH] {account_name}: Using PAT {mask_secret(access_token)} (no browser needed)')
+	elif account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
 		assert account.email is not None and account.password is not None
 		login_result = await login_with_credentials(
@@ -446,10 +479,19 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		if not user_cookies:
 			print(f'[FAILED] {account_name}: Invalid configuration format')
 			return False, None, None
-		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
+		waf_cookies = await ensure_waf_cookies(account_name, provider_config)
+		if waf_cookies is None:
+			return False, None, None
+		all_cookies = {**waf_cookies, **user_cookies}
 		auth_method = 'session cookies'
 
-	if not all_cookies:
+	if access_token:
+		# PAT 路径：WAF cookie 用纯 Python 解，失败才回落浏览器
+		waf_cookies = await ensure_waf_cookies(account_name, provider_config)
+		if waf_cookies is None:
+			return False, None, None
+		all_cookies = waf_cookies
+	elif not all_cookies:
 		return False, None, None
 
 	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
@@ -460,6 +502,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		account_name,
 		provider_config,
 		api_user_override=resolved_api_user,
+		access_token=access_token,
 		use_proxy=provider_config.use_proxy,
 	)
 
@@ -471,6 +514,7 @@ def run_check_in_requests(
 	provider_config,
 	*,
 	api_user_override: str | None = None,
+	access_token: str | None = None,
 	use_proxy: bool = False,
 ) -> tuple[bool, dict | None, dict | None]:
 	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
@@ -502,9 +546,12 @@ def run_check_in_requests(
 				'Sec-Fetch-Site': 'same-origin',
 			}
 
-			api_user = api_user_override or account.api_user
-			if api_user:
-				headers[provider_config.api_user_key] = api_user
+			if access_token:
+				headers['Authorization'] = f'Bearer {access_token}'
+			else:
+				api_user = api_user_override or account.api_user
+				if api_user:
+					headers[provider_config.api_user_key] = api_user
 
 			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
 			user_info_before = get_user_info(client, headers, user_info_url)
@@ -768,10 +815,18 @@ async def main():
 				'account_name': account.get_display_name(i),
 				'provider': account.provider,
 				'success': success,
-				'balance_before': user_info_before.get('display') if (user_info_before and user_info_before.get('success')) else None,
-				'balance_after': user_info_after.get('display') if (user_info_after and user_info_after.get('success')) else None,
-				'balance_before_raw': user_info_before.get('quota') if (user_info_before and user_info_before.get('success')) else None,
-				'balance_after_raw': user_info_after.get('quota') if (user_info_after and user_info_after.get('success')) else None,
+				'balance_before': user_info_before.get('display')
+				if (user_info_before and user_info_before.get('success'))
+				else None,
+				'balance_after': user_info_after.get('display')
+				if (user_info_after and user_info_after.get('success'))
+				else None,
+				'balance_before_raw': user_info_before.get('quota')
+				if (user_info_before and user_info_before.get('success'))
+				else None,
+				'balance_after_raw': user_info_after.get('quota')
+				if (user_info_after and user_info_after.get('success'))
+				else None,
 				'error_message': None if success else ((user_info_after or {}).get('error') or 'Check-in failed'),
 			}
 			structured_results.append(account_result_data)
@@ -793,17 +848,19 @@ async def main():
 			notification_content.append(f'[FAIL] {account_name} exception: {str(e)[:50]}...')
 
 			# 添加异常的结构化数据
-			structured_results.append({
-				'account_index': i + 1,
-				'account_name': account_name,
-				'provider': account.provider,
-				'success': False,
-				'balance_before': None,
-				'balance_after': None,
-				'balance_before_raw': None,
-				'balance_after_raw': None,
-				'error_message': f'Exception: {str(e)[:50]}...'
-			})
+			structured_results.append(
+				{
+					'account_index': i + 1,
+					'account_name': account_name,
+					'provider': account.provider,
+					'success': False,
+					'balance_before': None,
+					'balance_after': None,
+					'balance_before_raw': None,
+					'balance_after_raw': None,
+					'error_message': f'Exception: {str(e)[:50]}...',
+				}
+			)
 
 	# 检查余额变化
 	current_balance_hash = generate_balance_hash(current_balances) if current_balances else None
@@ -833,9 +890,9 @@ async def main():
 		save_balance_hash(current_balance_hash)
 
 	# ========== jiubanai 签到 ==========
-	print('\n' + '='*50)
+	print('\n' + '=' * 50)
 	print('[SYSTEM] Starting jiubanai check-in process')
-	print('='*50)
+	print('=' * 50)
 
 	jiubanai_accounts = load_jiubanai_accounts()
 	jiubanai_success = 0
@@ -861,17 +918,19 @@ async def main():
 				jiubanai_notification_content.append(account_result)
 
 				# 添加结构化数据
-				structured_results.append({
-					'account_index': total_count + i + 1,
-					'account_name': f'jiubanai Account {i + 1}',
-					'provider': 'jiubanai',
-					'success': success,
-					'balance_before': user_info if success else None,
-					'balance_after': user_info if success else None,
-					'balance_before_raw': None,
-					'balance_after_raw': None,
-					'error_message': user_info if not success else None
-				})
+				structured_results.append(
+					{
+						'account_index': total_count + i + 1,
+						'account_name': f'jiubanai Account {i + 1}',
+						'provider': 'jiubanai',
+						'success': success,
+						'balance_before': user_info if success else None,
+						'balance_after': user_info if success else None,
+						'balance_before_raw': None,
+						'balance_after_raw': None,
+						'error_message': user_info if not success else None,
+					}
+				)
 
 			except Exception as e:
 				print(f'[FAILED] jiubanai Account {i + 1} processing exception: {e}')
@@ -879,24 +938,26 @@ async def main():
 				jiubanai_notification_content.append(f'[FAIL] jiubanai Account {i + 1} exception: {str(e)[:50]}...')
 
 				# 添加异常的结构化数据
-				structured_results.append({
-					'account_index': total_count + i + 1,
-					'account_name': f'jiubanai Account {i + 1}',
-					'provider': 'jiubanai',
-					'success': False,
-					'balance_before': None,
-					'balance_after': None,
-					'balance_before_raw': None,
-					'balance_after_raw': None,
-					'error_message': f'Exception: {str(e)[:50]}...'
-				})
+				structured_results.append(
+					{
+						'account_index': total_count + i + 1,
+						'account_name': f'jiubanai Account {i + 1}',
+						'provider': 'jiubanai',
+						'success': False,
+						'balance_before': None,
+						'balance_after': None,
+						'balance_before_raw': None,
+						'balance_after_raw': None,
+						'error_message': f'Exception: {str(e)[:50]}...',
+					}
+				)
 	else:
 		print('[INFO] No jiubanai accounts configured, skipping')
 
 	# ========== baozi 签到 ==========
-	print('\n' + '='*50)
+	print('\n' + '=' * 50)
 	print('[SYSTEM] Starting baozi check-in process')
-	print('='*50)
+	print('=' * 50)
 
 	baozi_accounts = load_baozi_accounts()
 	baozi_success = 0
@@ -923,17 +984,19 @@ async def main():
 				baozi_notification_content.append(account_result)
 
 				# 添加结构化数据
-				structured_results.append({
-					'account_index': total_count + jiubanai_total + i + 1,
-					'account_name': account_name,
-					'provider': 'baozi',
-					'success': success,
-					'balance_before': user_info if success else None,
-					'balance_after': user_info if success else None,
-					'balance_before_raw': None,
-					'balance_after_raw': None,
-					'error_message': user_info if not success else None
-				})
+				structured_results.append(
+					{
+						'account_index': total_count + jiubanai_total + i + 1,
+						'account_name': account_name,
+						'provider': 'baozi',
+						'success': success,
+						'balance_before': user_info if success else None,
+						'balance_after': user_info if success else None,
+						'balance_before_raw': None,
+						'balance_after_raw': None,
+						'error_message': user_info if not success else None,
+					}
+				)
 
 			except Exception as e:
 				print(f'[FAILED] baozi Account {i + 1} processing exception: {e}')
@@ -942,17 +1005,19 @@ async def main():
 
 				# 添加异常的结构化数据
 				account_name = account.get('name', f'baozi Account {i + 1}')
-				structured_results.append({
-					'account_index': total_count + jiubanai_total + i + 1,
-					'account_name': account_name,
-					'provider': 'baozi',
-					'success': False,
-					'balance_before': None,
-					'balance_after': None,
-					'balance_before_raw': None,
-					'balance_after_raw': None,
-					'error_message': f'Exception: {str(e)[:50]}...'
-				})
+				structured_results.append(
+					{
+						'account_index': total_count + jiubanai_total + i + 1,
+						'account_name': account_name,
+						'provider': 'baozi',
+						'success': False,
+						'balance_before': None,
+						'balance_after': None,
+						'balance_before_raw': None,
+						'balance_after_raw': None,
+						'error_message': f'Exception: {str(e)[:50]}...',
+					}
+				)
 	else:
 		print('[INFO] No baozi accounts configured, skipping')
 
@@ -1019,9 +1084,9 @@ async def main():
 				screenshot_hint += ' to `checkin_screenshots/`'
 			notify_content += f'\n\n{screenshot_hint}'
 
-		print('\n' + '='*50)
+		print('\n' + '=' * 50)
 		print('[FINAL RESULTS]')
-		print('='*50)
+		print('=' * 50)
 		print(notify_content)
 
 		# 使用结构化通知
@@ -1031,9 +1096,9 @@ async def main():
 			'summary': {
 				'success_count': total_all_success,
 				'total_count': total_all_accounts,
-				'execution_time': datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+				'execution_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
 			},
-			'accounts': structured_results
+			'accounts': structured_results,
 		}
 
 		notify.push_message_structured(notification_data, msg_type='text')
