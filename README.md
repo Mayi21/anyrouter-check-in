@@ -31,6 +31,9 @@
 
 点击右上角的 "Fork" 按钮，将本仓库 fork 到你的账户。
 
+> **依赖说明**：默认只装 `httpx` + `python-dotenv`，纯 PAT 签到够用。
+> 只有需要浏览器登录或 WAF 兜底时才装浏览器依赖：`uv sync --extra browser`。
+
 ### 2. 获取账号信息
 
 **推荐方式：Personal Access Token（PAT）**。新版 new-api 的 dashboard 鉴权已经

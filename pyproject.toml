@@ -5,8 +5,14 @@ description = "Anyrouter or newapi system check in"
 requires-python = ">=3.11"
 dependencies = [
   "httpx[http2]>=0.24.0",
-  "cloakbrowser>=0.3.0",
   "python-dotenv>=1.0.0"
+]
+
+# 可选：只有需要用浏览器登录（无 PAT 的账号）或 WAF 算法失效需要兜底时才安装。
+#   uv sync --extra browser
+[project.optional-dependencies]
+browser = [
+  "cloakbrowser>=0.3.0",
 ]
 
 [dependency-groups]

@@ -16,7 +16,6 @@ if hasattr(sys.stderr, 'reconfigure'):
 	sys.stderr.reconfigure(line_buffering=True)
 
 import httpx
-from cloakbrowser import launch_async
 from dotenv import load_dotenv
 
 from utils.browser import (
@@ -155,6 +154,12 @@ async def get_waf_cookies_with_browser(
 ):
 	"""使用浏览器获取 WAF cookies"""
 	print(f'[PROCESSING] {account_name}: Starting browser to get WAF cookies...')
+
+	try:
+		from cloakbrowser import launch_async
+	except ModuleNotFoundError:
+		print(f'[FAILED] {account_name}: 浏览器兜底需要 cloakbrowser，请执行 `uv sync --extra browser` 后重试')
+		return None
 
 	launch_kwargs: dict = {'headless': True}
 	proxy = get_playwright_proxy(use_proxy=use_proxy)

@@ -1,5 +1,5 @@
 version = 1
-revision = 2
+revision = 5
 requires-python = ">=3.11"
 
 [[package]]
@@ -21,9 +21,13 @@ name = "anyrouter-check-in"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
-    { name = "cloakbrowser" },
     { name = "httpx", extra = ["http2"] },
     { name = "python-dotenv" },
+]
+
+[package.optional-dependencies]
+browser = [
+    { name = "cloakbrowser" },
 ]
 
 [package.dev-dependencies]
@@ -41,10 +45,11 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cloakbrowser", specifier = ">=0.3.0" },
+    { name = "cloakbrowser", marker = "extra == 'browser'", specifier = ">=0.3.0" },
     { name = "httpx", extras = ["http2"], specifier = ">=0.24.0" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
 ]
+provides-extras = ["browser"]
 
 [package.metadata.requires-dev]
 dev = [

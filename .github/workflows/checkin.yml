@@ -43,26 +43,6 @@ jobs:
         uv sync --frozen
         echo "✅ 环境初始化完成"
 
-    - name: 安装系统依赖
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y xvfb fonts-noto-color-emoji fonts-freefont-ttf fonts-unifont \
-          fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf
-
-    - name: 缓存 CloakBrowser 二进制
-      uses: actions/cache@v5
-      id: cloakbrowser-cache
-      with:
-        path: ~/.cloakbrowser
-        key: ${{ runner.os }}-cloakbrowser-v1
-        restore-keys: |
-          ${{ runner.os }}-cloakbrowser-
-
-    - name: 安装 CloakBrowser
-      run: |
-        uv run python -m cloakbrowser install
-        echo "✅ CloakBrowser 安装完成"
-
     - name: 恢复余额历史缓存
       uses: actions/cache@v5
       with:
@@ -71,14 +51,6 @@ jobs:
         restore-keys: |
           balance-hash-${{ github.ref_name }}-
           balance-hash-
-
-    - name: 恢复浏览器 Profile 缓存
-      uses: actions/cache@v5
-      with:
-        path: .browser_profiles
-        key: browser-profiles-${{ runner.os }}-v1
-        restore-keys: |
-          browser-profiles-${{ runner.os }}-
 
     - name: 配置代理
       env:
@@ -91,9 +63,6 @@ jobs:
     - name: 执行签到
       env:
         DEBUG_MODE: ${{ env.DEBUG_MODE }}
-        CHECKIN_HEADLESS: false
-        CHECKIN_HUMANIZE: true
-        CHECKIN_WAIT_TIMEOUT_MS: 120000
         ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
         PROVIDERS: ${{ secrets.PROVIDERS }}
         JIUBANAI_ACCOUNTS: ${{ secrets.JIUBANAI_ACCOUNTS }}
@@ -117,8 +86,7 @@ jobs:
         GOTIFY_PRIORITY: ${{ secrets.GOTIFY_PRIORITY }}
         BARK_KEY: ${{ secrets.BARK_KEY }}
         BARK_SERVER: ${{ secrets.BARK_SERVER }}
-      run: |
-        xvfb-run -a --server-args="-screen 0 1920x1080x24" uv run checkin.py
+      run: uv run checkin.py
 
     - name: 上传调试截图
       if: always() && env.DEBUG_MODE == 'true'
